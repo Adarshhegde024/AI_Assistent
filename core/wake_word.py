@@ -142,6 +142,26 @@ def install_and_download(logger: Callable[[str], None] = print) -> tuple[bool, s
         return False, f"setup error: {e}"
 
 
+class SpeechEnergyVAD:
+    """Lightweight adaptive noise-floor Voice Activity Detector (no heavy deps)."""
+
+    def __init__(self, initial_noise_rms: float = 40.0):
+        self.noise_rms = float(initial_noise_rms)
+
+    def analyze(self, frame_int16) -> tuple[bool, float]:
+        """Update noise estimate and return (is_speech, rms)."""
+        import numpy as np
+        x = np.asarray(frame_int16, dtype=np.float32)
+        rms = float(np.sqrt(np.mean(x * x))) if x.size else 0.0
+        gate = max(48.0, self.noise_rms * 2.15)
+        is_speech = rms >= gate
+        if not is_speech:
+            # Quiet room lowers baseline quicker; higher hum rises gently
+            alpha = 0.08 if rms < self.noise_rms else 0.015
+            self.noise_rms = max(12.0, min(600.0, (1.0 - alpha) * self.noise_rms + alpha * rms))
+        return is_speech, rms
+
+
 class WakeWordDetector:
     """
     Runs the wake model in a dedicated thread. The mic thread calls feed() with
@@ -165,6 +185,11 @@ class WakeWordDetector:
         self._ready = False
         self._last_detect_at = 0.0
         self._reset_requested = False
+        self._vad = SpeechEnergyVAD()
+
+    @property
+    def noise_floor(self) -> float:
+        return round(self._vad.noise_rms, 1)
 
     def set_threshold(self, threshold: float) -> None:
         self._threshold = max(0.08, min(0.90, float(threshold)))
@@ -264,7 +289,9 @@ class WakeWordDetector:
                         except Exception:
                             pass
 
-                boosted = self._boost_soft_speech(np.asarray(frame, dtype=np.int16))
+                raw_np = np.asarray(frame, dtype=np.int16)
+                is_speech, rms = self._vad.analyze(raw_np)
+                boosted = self._boost_soft_speech(raw_np) if is_speech else raw_np
                 pcm_buf = np.concatenate((pcm_buf, boosted)) if pcm_buf.size else boosted
 
                 # Process in openwakeword's optimal 1280-sample (80 ms) chunks

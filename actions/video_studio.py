@@ -529,7 +529,9 @@ def _synthesize_voiceover(text: str, voice: str = "en-US-AndrewNeural") -> tuple
     try:
         import edge_tts
         out_mp3 = Path(tempfile.mktemp(suffix=".mp3"))
+        from core.tts import voice_for_text
         edge_voice = voice if "-" in str(voice) else "en-US-AndrewNeural"
+        edge_voice = voice_for_text(clean_text, edge_voice)
 
         async def _gen():
             comm = edge_tts.Communicate(clean_text, edge_voice)

@@ -10,11 +10,18 @@ from __future__ import annotations
 import asyncio
 import os
 import queue as _queue
+import re
 import threading
 from typing import Callable, Optional
 
 import numpy as np
 import sounddevice as sd
+
+try:
+    import truststore
+    truststore.inject_into_ssl()
+except Exception:
+    pass
 
 
 
@@ -102,11 +109,45 @@ def _play_audio_bytes(audio_bytes: bytes) -> None:
 # Engines
 # ---------------------------------------------------------------------------
 
-class EdgeTTSEngine:
-    """Microsoft EdgeTTS – free, requires internet."""
+_LANG_VOICES = {
+    "kn": ("kn-IN-GaganNeural", "kn-IN-SapnaNeural"),
+    "hi": ("hi-IN-SwaraNeural", "hi-IN-MadhurNeural"),
+    "en-in": ("en-IN-PrabhatNeural", "en-IN-NeerjaNeural"),
+}
 
-    def __init__(self, voice: str = "en-US-GuyNeural"):
+
+def detect_speech_language(text: str) -> str:
+    """Detect script/language code ('kn', 'hi', or 'en') from text."""
+    s = text or ""
+    if re.search(r"[\u0C80-\u0CFF]", s):
+        return "kn"
+    if re.search(r"[\u0900-\u097F]", s):
+        return "hi"
+    return "en"
+
+
+def voice_candidates_for_text(text: str, default_voice: str = "en-US-GuyNeural") -> list[str]:
+    """Return ordered EdgeTTS voice candidates matching the script of `text`."""
+    lang = detect_speech_language(text)
+    if lang in _LANG_VOICES:
+        cands = list(_LANG_VOICES[lang])
+        if default_voice not in cands:
+            cands.append(default_voice)
+        return cands
+    return [default_voice]
+
+
+def voice_for_text(text: str, default_voice: str = "en-US-GuyNeural") -> str:
+    """Pick matching regional EdgeTTS neural voice when Kannada/Hindi text is spoken."""
+    return voice_candidates_for_text(text, default_voice)[0]
+
+
+class EdgeTTSEngine:
+    """Microsoft EdgeTTS – free, internet required, bilingual voice-aware."""
+
+    def __init__(self, voice: str = "en-US-GuyNeural", auto_multilingual: bool = True):
         self.voice = voice
+        self.auto_multilingual = auto_multilingual
 
     def speak(self, text: str) -> None:
         loop = asyncio.new_event_loop()
@@ -119,12 +160,26 @@ class EdgeTTSEngine:
 
     async def _synth(self, text: str) -> bytes:
         import edge_tts
-        comm = edge_tts.Communicate(text, self.voice)
-        buf  = bytearray()
-        async for chunk in comm.stream():
-            if chunk["type"] == "audio":
-                buf.extend(chunk["data"])
-        return bytes(buf)
+        candidates = (
+            voice_candidates_for_text(text, self.voice)
+            if self.auto_multilingual
+            else [self.voice]
+        )
+        last_err = None
+        for chosen_voice in candidates:
+            try:
+                comm = edge_tts.Communicate(text, chosen_voice)
+                buf = bytearray()
+                async for chunk in comm.stream():
+                    if chunk["type"] == "audio":
+                        buf.extend(chunk["data"])
+                if buf:
+                    return bytes(buf)
+            except Exception as exc:
+                last_err = exc
+        if last_err is not None:
+            raise last_err
+        return b""
 
 
 # ---------------------------------------------------------------------------
