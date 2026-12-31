@@ -726,6 +726,28 @@ def _generate_ai_image(prompt: str, aspect: str = "16:9", scene_title: str = "",
     w, h = dims.get(aspect, (1280, 720))
     out = Path(tempfile.mktemp(suffix=".png"))
 
+    # 0. Local zero-quota ComfyUI diffusion (when ComfyUI/Pinokio server is running)
+    try:
+        from memory.config_manager import get_plugin_setting
+        from core.comfy_client import comfyui_txt2img
+        comfy_url = (get_plugin_setting("cinema_studio_pro", "comfyui_url", "http://127.0.0.1:8188") or "").strip()
+        comfy_ckpt = (get_plugin_setting("cinema_studio_pro", "comfyui_checkpoint", "") or "").strip()
+        if comfy_url:
+            raw_comfy = comfyui_txt2img(
+                prompt,
+                width=min(w, 896),
+                height=min(h, 896),
+                checkpoint=comfy_ckpt,
+                base_url=comfy_url,
+                seed=seed,
+            )
+            valid = _validate_image_bytes(raw_comfy or b"")
+            if valid:
+                out.write_bytes(valid)
+                return out
+    except Exception as e:
+        print(f"[VideoStudio] ComfyUI skipped: {str(e)[:100]}")
+
     # 1. Optional Hugging Face FLUX.1-schnell (if token configured in Cinema Studio Pro)
     try:
         from memory.config_manager import get_plugin_setting

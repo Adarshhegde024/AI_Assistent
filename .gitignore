@@ -10,6 +10,11 @@ config/api_keys.json
 config/secret.key
 config/chat_history.json
 config/mcp_servers.json
+config/local_calendar.json
+config/smart_home_devices.json
+config/career_state.json
+config/macros.json
+config/models/
 config/certs/
 config/whatsapp_web/
 **/token*.json

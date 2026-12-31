@@ -1011,33 +1011,53 @@ class JarvisLive:
                 asyncio.create_task(_do_shutdown())
 
             elif self._action_registry.has(name):
-                # file_processor / video_studio: fall back to the currently-uploaded HUD file
-                if name in ("file_processor", "video_studio") and not args.get("file_path") and self.ui.current_file:
-                    args["file_path"] = self.ui.current_file
-                _ctx = {"player": self.ui, "speak": self.speak,
-                        "response": None, "session_memory": None}
-                r = await loop.run_in_executor(None, lambda: self._action_registry.run(name, args, _ctx))
-                result = r or "Done."
-                # web_search: mirror results to the on-screen content panel
-                if (name == "web_search" and r
-                        and not r.startswith("No results")
-                        and not r.startswith("Search failed")):
-                    _mode  = args.get("mode", "search")
-                    _query = args.get("query") or ", ".join(args.get("items", []))
-                    _label = f"{_mode.upper()} — {_query[:38]}" if _query else _mode.upper()
-                    self.ui.show_content(_label, r)
+                from core import governance as _gov
+                allowed, block_reason = _gov.check_permission(name, args)
+                if not allowed:
+                    result = block_reason
+                    _gov.record_audit(name, args, result, status="blocked")
+                elif name == "workflow_governor" and str(args.get("action") or "").lower() == "reload_plugins":
+                    cnt, rej = await loop.run_in_executor(None, self._plugin_registry.reload)
+                    result = f"Live plugin registry hot-reloaded: {cnt} active, {rej} rejected."
+                    _gov.record_audit(name, args, result, status="ok")
+                else:
+                    # file_processor / video_studio: fall back to the currently-uploaded HUD file
+                    if name in ("file_processor", "video_studio") and not args.get("file_path") and self.ui.current_file:
+                        args["file_path"] = self.ui.current_file
+                    _ctx = {"player": self.ui, "speak": self.speak,
+                            "response": None, "session_memory": None}
+                    r = await loop.run_in_executor(None, lambda: self._action_registry.run(name, args, _ctx))
+                    result = r or "Done."
+                    _gov.record_audit(name, args, result, status="ok")
+                    _gov.maybe_record_step(name, args)
+                    # web_search: mirror results to the on-screen content panel
+                    if (name == "web_search" and r
+                            and not r.startswith("No results")
+                            and not r.startswith("Search failed")):
+                        _mode  = args.get("mode", "search")
+                        _query = args.get("query") or ", ".join(args.get("items", []))
+                        _label = f"{_mode.upper()} — {_query[:38]}" if _query else _mode.upper()
+                        self.ui.show_content(_label, r)
 
             else:
                 if self._plugin_registry.has(name):
-                    if name == "cinema_studio_pro" and "file_path" not in args and "src" not in args:
-                        cf = getattr(self.ui, "current_file", None)
-                        if cf:
-                            args["file_path"] = cf
-                    r = await loop.run_in_executor(
-                        None,
-                        lambda: self._plugin_registry.run(name, args, player=self.ui, session_memory=None)
-                    )
-                    result = r or "Done."
+                    from core import governance as _gov
+                    allowed, block_reason = _gov.check_permission(name, args)
+                    if not allowed:
+                        result = block_reason
+                        _gov.record_audit(name, args, result, status="blocked")
+                    else:
+                        if name == "cinema_studio_pro" and "file_path" not in args and "src" not in args:
+                            cf = getattr(self.ui, "current_file", None)
+                            if cf:
+                                args["file_path"] = cf
+                        r = await loop.run_in_executor(
+                            None,
+                            lambda: self._plugin_registry.run(name, args, player=self.ui, session_memory=None)
+                        )
+                        result = r or "Done."
+                        _gov.record_audit(name, args, result, status="ok")
+                        _gov.maybe_record_step(name, args)
                 else:
                     result = f"Unknown tool: {name}"
 

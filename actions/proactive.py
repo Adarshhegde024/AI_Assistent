@@ -170,6 +170,15 @@ class ProactiveEngine:
             gh_str = ", ".join(f"{e['type']}@{e['repo'].split('/')[-1]}" for e in gh_events[:3])
             lines.append(f"- Recent GitHub ({github_user}): {gh_str}")
 
+        try:
+            from plugins.calendar_assistant import get_upcoming_events
+            evs = get_upcoming_events(days=2, limit=4)
+            if evs:
+                cal_str = ", ".join(f"{e['start']} {e['title']}" for e in evs[:3])
+                lines.append(f"- Upcoming schedule: {cal_str}")
+        except Exception:
+            pass
+
         return {
             "text": "\n".join(lines),
             "projects_count": len(projects),

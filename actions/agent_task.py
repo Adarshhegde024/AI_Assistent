@@ -57,35 +57,166 @@ def _available_tools() -> dict[str, dict]:
 
 
 def _plan_steps(goal: str, tools: dict[str, dict]) -> list[dict]:
-    from google import genai
+    from core.llm_client import generate_resilient_text
 
     catalog = "\n".join(
         f"- {name}: {info['description'][:180]} | params={list((info['parameters'].get('properties') or {}).keys())}"
         for name, info in sorted(tools.items())
     )
-    prompt = f"""You are JARVIS's task planner. Break the user's goal into an ordered list of tool calls (max {_MAX_STEPS} steps).
+    prompt = f"""You are JARVIS's parallel DAG task planner. Break the user's goal into step objects (max {_MAX_STEPS} steps).
 Available tools:
 {catalog}
 
-Special wait step allowed: {{"tool": "wait", "args": {{"seconds": 2.0}}}}
+Special wait step allowed: {{"id": "w1", "tool": "wait", "args": {{"seconds": 2.0}}, "depends_on": []}}
 
 Rules:
-- Return ONLY a JSON array of objects: [{{"tool": "...", "args": {{...}}}}]. No markdown, no explanation.
+- Return ONLY a JSON array of objects:
+  [{{"id": "s1", "tool": "...", "args": {{...}}, "depends_on": []}}]
+- Independent tasks MUST have `"depends_on": []` so they run in parallel!
+- If step B needs step A's output, list `"s1"` in `"depends_on"` and optionally reference `{{{{s1}}}}` inside step B's string argument.
 - Use exact tool names and parameter names from the list above.
-- If the goal opens a web page/video and then interacts with it (e.g. fullscreen 'f' or closing tabs), add a short wait (2-3s) after opening.
+- If opening a page/video then sending a keypress (e.g. fullscreen), depend on the open step + a short wait.
 
 Goal: {goal}
 JSON:"""
 
-    client = genai.Client(api_key=_get_api_key())
-    resp = client.models.generate_content(model="gemini-3.5-flash", contents=prompt)
-    raw = (resp.text or "").strip()
-    raw = re.sub(r"^```[a-zA-Z]*\r?\n?", "", raw)
+    raw = generate_resilient_text(prompt, gemini_api_key=_get_api_key())
+    raw = re.sub(r"^```[a-zA-Z]*\r?\n?", "", (raw or "").strip())
     raw = re.sub(r"\r?\n?```\s*$", "", raw).strip()
-    steps = json.loads(raw)
+    m = re.search(r"\[.*\]", raw, re.DOTALL)
+    steps = json.loads(m.group(0) if m else raw)
     if not isinstance(steps, list):
         raise ValueError("Planner did not return a JSON array.")
-    return steps[:_MAX_STEPS]
+    normalized = []
+    for idx, st in enumerate(steps[:_MAX_STEPS], 1):
+        if not isinstance(st, dict):
+            continue
+        sid = str(st.get("id") or f"s{idx}").strip()
+        deps = st.get("depends_on") if isinstance(st.get("depends_on"), list) else []
+        normalized.append({
+            "id": sid,
+            "tool": str(st.get("tool") or "").strip(),
+            "args": st.get("args") if isinstance(st.get("args"), dict) else {},
+            "depends_on": [str(d) for d in deps],
+        })
+    return normalized
+
+
+def _resolve_refs(obj, outputs: dict[str, str]):
+    """Replace `{{step_id}}` placeholders in strings/dicts/lists with prior step outputs."""
+    if isinstance(obj, str):
+        def _sub(match):
+            key = match.group(1).strip()
+            return outputs.get(key, match.group(0))[:900]
+        return re.sub(r"\{\{([a-zA-Z0-9_-]+)\}\}", _sub, obj)
+    if isinstance(obj, dict):
+        return {k: _resolve_refs(v, outputs) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_resolve_refs(v, outputs) for v in obj]
+    return obj
+
+
+def _invoke_tool_step(
+    tool_name: str,
+    args: dict,
+    tools: dict[str, dict],
+    player=None,
+    session_memory=None,
+    speak=None,
+) -> str:
+    if tool_name == "wait":
+        secs = max(0.05, min(15.0, float(args.get("seconds", 1.5))))
+        time.sleep(secs)
+        return f"Waited {secs:.1f}s"
+
+    entry = tools.get(tool_name)
+    if not entry:
+        raise ValueError(f"Unknown tool '{tool_name}'")
+
+    import inspect
+    fn = entry["handler"]
+    sig = inspect.signature(fn)
+    has_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    kw = {}
+    if has_var or "player" in sig.parameters:
+        kw["player"] = player
+    if has_var or "session_memory" in sig.parameters:
+        kw["session_memory"] = session_memory
+    if has_var or "speak" in sig.parameters:
+        kw["speak"] = speak
+
+    def _call(a: dict) -> str:
+        res = fn(a, **kw) if entry["kind"] == "plugin" else fn(parameters=a, **kw)
+        return str(res if res is not None else "Done.")
+
+    try:
+        out = _call(args)
+        # Transient soft retry once if tool hit temporary network/lock hiccup
+        if out.lower().startswith(("error:", "tool ", f"{tool_name} '")) and "503" in out:
+            time.sleep(0.5)
+            out = _call(args)
+        return out
+    except Exception as first_exc:
+        # Self-healing retry for transient execution error
+        time.sleep(0.35)
+        try:
+            return _call(args)
+        except Exception as second_exc:
+            return f"{tool_name} error: {second_exc or first_exc}"
+
+
+def _execute_dag(
+    steps: list[dict],
+    tools: dict[str, dict],
+    player=None,
+    session_memory=None,
+    speak=None,
+) -> list[str]:
+    """Execute planned DAG waves concurrently when dependencies are satisfied."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    outputs: dict[str, str] = {}
+    done_ids: set[str] = set()
+    remaining = list(steps)
+    ordered_log: list[str] = []
+
+    while remaining:
+        ready = [st for st in remaining if all(d in done_ids or d not in {s["id"] for s in steps} for d in st["depends_on"])]
+        if not ready:
+            # Break malformed dependency cycle cleanly by running next remaining step
+            ready = [remaining[0]]
+
+        if player:
+            try:
+                names = ", ".join(f"{s['id']}:{s['tool']}" for s in ready)
+                player.write_log(f"[Agent] Wave ({len(ready)}): {names}")
+            except Exception:
+                pass
+
+        def _run_one(st: dict) -> tuple[dict, str]:
+            resolved_args = _resolve_refs(st.get("args") or {}, outputs)
+            res = _invoke_tool_step(
+                st["tool"], resolved_args, tools,
+                player=player, session_memory=session_memory, speak=speak,
+            )
+            return st, res
+
+        if len(ready) == 1:
+            st, out = _run_one(ready[0])
+            outputs[st["id"]] = out
+            done_ids.add(st["id"])
+            ordered_log.append(f"[{st['id']}] {st['tool']}: {out[:160]}")
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(ready))) as pool:
+                for st, out in pool.map(_run_one, ready):
+                    outputs[st["id"]] = out
+                    done_ids.add(st["id"])
+                    ordered_log.append(f"[{st['id']}] {st['tool']}: {out[:160]}")
+
+        ready_ids = {s["id"] for s in ready}
+        remaining = [s for s in remaining if s["id"] not in ready_ids]
+
+    return ordered_log
 
 
 def agent_task(
@@ -101,7 +232,7 @@ def agent_task(
         return "Please provide a goal for agent_task."
 
     if player:
-        player.write_log(f"[Agent] Planning: {goal}")
+        player.write_log(f"[Agent] Planning DAG: {goal}")
 
     tools = _available_tools()
     try:
@@ -112,44 +243,19 @@ def agent_task(
     if not steps:
         return "No actionable steps were planned."
 
-    results: list[str] = []
-    for idx, step in enumerate(steps, 1):
-        tool_name = str(step.get("tool", "")).strip()
-        args = step.get("args") or {}
-        if not isinstance(args, dict):
-            args = {}
-
-        if tool_name == "wait":
-            secs = max(0.1, min(15.0, float(args.get("seconds", 1.5))))
-            time.sleep(secs)
-            results.append(f"{idx}. Waited {secs:.1f}s")
-            continue
-
-        entry = tools.get(tool_name)
-        if not entry:
-            results.append(f"{idx}. Skipped unknown tool '{tool_name}'")
-            continue
-
-        if player:
-            player.write_log(f"[Agent] Step {idx}/{len(steps)}: {tool_name}")
-
+    if player:
         try:
-            import inspect
-            fn = entry["handler"]
-            sig = inspect.signature(fn)
-            has_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-            kw = {}
-            if has_var or "player" in sig.parameters:
-                kw["player"] = player
-            if has_var or "session_memory" in sig.parameters:
-                kw["session_memory"] = session_memory
-            if has_var or "speak" in sig.parameters:
-                kw["speak"] = speak
-            out = fn(args, **kw) if entry["kind"] == "plugin" else fn(parameters=args, **kw)
-            results.append(f"{idx}. {tool_name}: {str(out)[:140]}")
-        except Exception as e:
-            results.append(f"{idx}. {tool_name} error: {e}")
+            plan_md = "\n".join(
+                f"- **{s['id']}** `{s['tool']}` (deps={s['depends_on'] or 'none'})"
+                for s in steps
+            )
+            player.show_content(f"AGENT DAG ({len(steps)} steps)", plan_md)
+        except Exception:
+            pass
 
+    results = _execute_dag(
+        steps, tools, player=player, session_memory=session_memory, speak=speak
+    )
     summary = "\n".join(results)
     if player:
         player.write_log(f"[Agent] Completed {len(steps)} steps.")
@@ -159,10 +265,8 @@ def agent_task(
 TOOL = {
     "name": "agent_task",
     "description": (
-        "Plans and executes a complex multi-step goal (3+ steps) sequentially using "
-        "JARVIS's tools (e.g. open Chrome, play a video, wait, fullscreen; or read an "
-        "email and message someone). Only use for multi-step workflows that require "
-        "several tools in sequence."
+        "Plans and executes a complex multi-step goal (3+ steps) using a parallel DAG runner "
+        "with step output chaining (`{{step_id}}`), resilient LLM failover, and automatic self-healing retries."
     ),
     "parameters": {
         "type": "OBJECT",

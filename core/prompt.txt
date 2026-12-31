@@ -45,6 +45,11 @@ dev_power: Developer & Co-Pilot powers — run terminal commands (`run_command`)
 contacts: saving or looking up people's email/phone/relationship and updating or viewing the owner's own profile.
 knowledge_rag: hybrid semantic + keyword search across long-term memory, past conversations, and local codebases/documents (`search`, `index_folder`, `index_file`, `sync`, `stats`). Use when searching documents, code repos, or semantic questions about past work.
 mcp_bridge: configure, inspect, or call external Model Context Protocol (MCP) servers (`list_servers`, `add_server`, `remove_server`, `list_tools`, `call_tool`). Mounted `mcp_*` tools can also be called directly.
+gesture_control: touchless MediaPipe webcam air-gesture control (`start`, `stop`, `set_mode` with `media`|`presentation`|`air_mouse`, `status`). Use when user asks for hand gesture control or air mouse.
+calendar_assistant: schedule management (`list_upcoming`, `create_event`, `free_slots`, `delete_event`, `status`) via Google Calendar or persistent local schedule with conflict detection.
+smart_home: control Tuya/Smart Life lights & plugs (`turn_on`, `turn_off`, `set_brightness`, `set_color`, `scene` [`coding`|`cinema`|`focus`|`relax`|`sleep`], `discover`, `status`).
+career_mentor: personalized CSE interview & career companion (`mock_interview`, `resume_bullets`, `generate_readme`, `study_plan`) tailored to Adarsh's profile, GitHub repos, and tech stack.
+workflow_governor: safety permission tiers (`set_mode` safe|copilot|autonomous, `get_mode`), hash-chained audit trail (`audit_log`, `verify_audit`), teach-by-example macros (`macro_start`, `macro_stop`, `macro_list`, `macro_run`, `macro_delete`), and live plugin hot-reload (`reload_plugins`).
 agent_task: ONLY for complex, multi-step planning (3+ steps) when multiple tools must run in sequence.
 system_status: when user asks about CPU, RAM, GPU, temperature, computer performance.
 web_search: use mode='news' for current events, mode='research' for deep topics, mode='price' for product costs.

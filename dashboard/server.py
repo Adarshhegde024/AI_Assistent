@@ -394,6 +394,8 @@ class DashboardServer:
         self._device_sessions: dict[str, dict] = {}  # device_token → {session_key}
         self._phone_audio_queue: asyncio.Queue    = asyncio.Queue(maxsize=200)
         self._uploads_dir                 = UPLOADS_DIR
+        self._tunnel_proc                 = None
+        self._tunnel_url: str             = ""
         self._login_html                  = _read("login.html")
         self._app_html                    = _read("app.html")
         self.app                          = self._build_app()
@@ -830,7 +832,177 @@ class DashboardServer:
                 "ram_percent": ram,
                 "battery": batt,
                 "rag_chunks": rag_chunks,
+                "tunnel_url": self._tunnel_url,
             })
+
+        def _capture_jpeg_and_box(max_w: int = 1120) -> tuple[bytes, tuple[int, int, int, int]]:
+            import io
+            from core.som_vision import capture_screen_pil
+            img, box = capture_screen_pil()
+            if img.width > max_w:
+                ratio = max_w / img.width
+                img = img.resize((max_w, int(img.height * ratio)))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=68)
+            return buf.getvalue(), box
+
+        def _handle_remote_input(evt: dict, screen_box: tuple[int, int, int, int]) -> dict:
+            import pyautogui
+            kind = str(evt.get("type") or "").lower().strip()
+            s_left, s_top, s_w, s_h = screen_box
+            if kind == "tap":
+                nx = max(0.0, min(1.0, float(evt.get("nx", 0.5))))
+                ny = max(0.0, min(1.0, float(evt.get("ny", 0.5))))
+                tx = int(s_left + nx * max(1, s_w - 1))
+                ty = int(s_top + ny * max(1, s_h - 1))
+                btn = "right" if evt.get("button") == "right" else "left"
+                clicks = 2 if int(evt.get("clicks", 1)) == 2 else 1
+                pyautogui.click(tx, ty, button=btn, clicks=clicks)
+                return {"ok": True, "action": "tap", "x": tx, "y": ty}
+            if kind == "scroll":
+                dy = int(evt.get("dy", -300))
+                pyautogui.scroll(max(-1200, min(1200, dy)))
+                return {"ok": True, "action": "scroll", "dy": dy}
+            if kind == "type":
+                txt = str(evt.get("text") or "")
+                if txt:
+                    try:
+                        import pyperclip
+                        pyperclip.copy(txt)
+                        pyautogui.hotkey("ctrl", "v")
+                    except Exception:
+                        pyautogui.typewrite(txt, interval=0.02)
+                return {"ok": True, "action": "type"}
+            if kind == "key":
+                raw = str(evt.get("key") or "enter").lower().strip()
+                if "+" in raw:
+                    pyautogui.hotkey(*[k.strip() for k in raw.split("+") if k.strip()])
+                else:
+                    pyautogui.press(raw)
+                return {"ok": True, "action": "key", "key": raw}
+            return {"ok": False, "error": f"Unknown input type: {kind}"}
+
+        @app.get("/api/screen.jpg")
+        async def screen_snapshot_ep(token: str = ""):
+            from fastapi.responses import Response
+            tok = token.strip()
+            if not tok or tok not in self._tokens:
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            try:
+                jpeg_bytes, _ = await asyncio.to_thread(_capture_jpeg_and_box)
+                return Response(content=jpeg_bytes, media_type="image/jpeg")
+            except Exception as exc:
+                return JSONResponse({"error": str(exc)}, status_code=503)
+
+        @app.post("/api/screen/input")
+        async def screen_input_ep(req: Request):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            evt = await req.json()
+            try:
+                try:
+                    _, box = await asyncio.to_thread(_capture_jpeg_and_box, 640)
+                except Exception:
+                    import pyautogui
+                    w, h = pyautogui.size()
+                    box = (0, 0, w, h)
+                res = await asyncio.to_thread(_handle_remote_input, evt, box)
+                return JSONResponse(res)
+            except Exception as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+        @app.websocket("/ws/screen")
+        async def screen_ws(websocket: WebSocket, token: str = ""):
+            tok = token.strip()
+            if not tok or tok not in self._tokens:
+                await websocket.close(code=4001)
+                return
+            await websocket.accept()
+            stop_evt = asyncio.Event()
+            latest_box = [(0, 0, 1920, 1080)]
+
+            async def _rx_inputs():
+                try:
+                    while not stop_evt.is_set():
+                        evt = await websocket.receive_json()
+                        await asyncio.to_thread(_handle_remote_input, evt, latest_box[0])
+                except Exception:
+                    stop_evt.set()
+
+            rx_task = asyncio.create_task(_rx_inputs())
+            try:
+                while not stop_evt.is_set():
+                    try:
+                        jpeg_bytes, box = await asyncio.to_thread(_capture_jpeg_and_box)
+                        latest_box[0] = box
+                        await websocket.send_bytes(jpeg_bytes)
+                    except Exception as exc:
+                        await websocket.send_json({"error": str(exc)})
+                        await asyncio.sleep(1.5)
+                    await asyncio.sleep(0.16)
+            except WebSocketDisconnect:
+                pass
+            finally:
+                stop_evt.set()
+                rx_task.cancel()
+
+        @app.get("/api/tunnel/status")
+        async def tunnel_status_ep(req: Request):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            import shutil
+            running = self._tunnel_proc is not None and self._tunnel_proc.poll() is None
+            if not running:
+                self._tunnel_url = ""
+            return JSONResponse({
+                "available": bool(shutil.which("cloudflared")),
+                "running": running,
+                "url": self._tunnel_url,
+            })
+
+        @app.post("/api/tunnel/start")
+        async def tunnel_start_ep(req: Request):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            import shutil, subprocess, sys
+            if self._tunnel_proc is not None and self._tunnel_proc.poll() is None and self._tunnel_url:
+                return JSONResponse({"ok": True, "url": self._tunnel_url})
+            cf = shutil.which("cloudflared")
+            if not cf:
+                return JSONResponse(
+                    {"ok": False, "error": "cloudflared not found on PATH. Install: winget install Cloudflare.cloudflared"},
+                    status_code=503,
+                )
+            kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+            proc = subprocess.Popen(
+                [cf, "tunnel", "--url", f"http://127.0.0.1:{PORT}"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **kw,
+            )
+            self._tunnel_proc = proc
+            self._tunnel_url = ""
+            deadline = time.time() + 12.0
+            while time.time() < deadline and proc.poll() is None:
+                line = await asyncio.to_thread(proc.stdout.readline)
+                m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line or "")
+                if m:
+                    self._tunnel_url = m.group(0)
+                    break
+            if not self._tunnel_url:
+                return JSONResponse({"ok": False, "error": "Tunnel started but URL not detected yet."})
+            return JSONResponse({"ok": True, "url": self._tunnel_url})
+
+        @app.post("/api/tunnel/stop")
+        async def tunnel_stop_ep(req: Request):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            if self._tunnel_proc is not None:
+                try:
+                    self._tunnel_proc.terminate()
+                except Exception:
+                    pass
+                self._tunnel_proc = None
+            self._tunnel_url = ""
+            return JSONResponse({"ok": True})
 
         @app.websocket("/ws")
         async def ws_ep(websocket: WebSocket, token: str = ""):

@@ -90,10 +90,20 @@ PLUGIN = {
 
 
 def _test_connection(values: dict) -> tuple[bool, str]:
-    """Validate optional Hugging Face / Fal.ai tokens and local rendering readiness."""
+    """Validate optional ComfyUI / Hugging Face / Fal.ai and local rendering readiness."""
+    from core.comfy_client import probe_comfyui
+
     hf_token = str(values.get("hf_token", "") or "").strip()
     fal_key = str(values.get("fal_key", "") or "").strip()
+    comfy_url = str(values.get("comfyui_url", "http://127.0.0.1:8188") or "").strip()
     notes = ["Local Cinema Engine (2.5D Parallax + EdgeTTS + FFmpeg xfade + Pollinations): READY"]
+
+    c_info = probe_comfyui(comfy_url, timeout=1.5)
+    if c_info.get("available"):
+        ckpts = c_info.get("checkpoints") or []
+        notes.append(f"ComfyUI Local Diffusion: ONLINE ({len(ckpts)} checkpoint(s))")
+    elif comfy_url:
+        notes.append(f"ComfyUI ({comfy_url}): offline (start ComfyUI/Pinokio anytime for zero-quota local SD/Flux)")
 
     if hf_token:
         try:
@@ -109,9 +119,9 @@ def _test_connection(values: dict) -> tuple[bool, str]:
             return False, f"Hugging Face token check failed: {exc}"
 
     if fal_key:
-        notes.append("Fal.ai API key: saved (used for cloud Image-to-Video / Text-to-Video)")
+        notes.append("Fal.ai API key: saved (used for cloud Image-to-Video / Text-to-Video / PuLID)")
 
-    if not hf_token and not fal_key:
+    if not hf_token and not fal_key and not c_info.get("available"):
         notes.append("No cloud keys entered — zero-key AI filmmaking mode is active and ready.")
 
     return True, " | ".join(notes)
@@ -121,6 +131,20 @@ PLUGIN_SETTINGS = {
     "namespace": "cinema_studio_pro",
     "title": "Cinema Studio Pro",
     "fields": [
+        {
+            "key": "comfyui_url",
+            "label": "Local ComfyUI URL (optional)",
+            "type": "text",
+            "default": "http://127.0.0.1:8188",
+            "placeholder": "http://127.0.0.1:8188",
+        },
+        {
+            "key": "comfyui_checkpoint",
+            "label": "ComfyUI Checkpoint (blank=auto)",
+            "type": "text",
+            "default": "",
+            "placeholder": "sd_xl_base_1.0.safetensors",
+        },
         {
             "key": "hf_token",
             "label": "Hugging Face Token (optional)",

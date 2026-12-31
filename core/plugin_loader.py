@@ -36,10 +36,28 @@ class PluginRecord:
 
 
 class PluginRegistry:
-    def __init__(self, plugins: dict[str, PluginRecord], logger: Callable[[str], None]):
+    def __init__(
+        self,
+        plugins: dict[str, PluginRecord],
+        logger: Callable[[str], None],
+        plugins_dir: Path | None = None,
+        core_tool_names: set[str] | None = None,
+    ):
         self._plugins = plugins          # name -> PluginRecord, VALID entries only
         self._all_records: list[PluginRecord] = []   # valid + invalid, for UI listing
         self._logger = logger
+        self._plugins_dir = plugins_dir
+        self._core_tool_names = set(core_tool_names or set())
+
+    def reload(self) -> tuple[int, int]:
+        """Hot-reload all plugins/*.py and MCP mounts without restarting JARVIS."""
+        if not self._plugins_dir:
+            return len(self._plugins), 0
+        fresh = discover_plugins(self._plugins_dir, self._core_tool_names, logger=self._logger)
+        self._plugins = fresh._plugins
+        self._all_records = fresh._all_records
+        rejected = sum(1 for r in self._all_records if not r.valid)
+        return len(self._plugins), rejected
 
     # -- called by main.py at LiveConnectConfig build time --
     def get_tool_declarations(self) -> list[dict]:
@@ -214,7 +232,7 @@ def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
         else:
             logger(f"Plugin rejected: {path.name} — {rec.error}")
 
-    registry = PluginRegistry(valid, logger)
+    registry = PluginRegistry(valid, logger, plugins_dir=plugins_dir, core_tool_names=core_tool_names)
     registry._all_records = all_records
     try:
         from core.mcp_client import get_mcp_manager

@@ -179,6 +179,7 @@
   </header>
   <nav class="tabs">
     <button class="tab-btn active" id="tab-chat" onclick="switchTab('chat')">💬 Chat</button>
+    <button class="tab-btn" id="tab-screen" onclick="switchTab('screen')">🖥️ Screen</button>
     <button class="tab-btn" id="tab-studio" onclick="switchTab('studio')">🎬 Studio Media</button>
     <button class="tab-btn" id="tab-sys" onclick="switchTab('sys')">⚡ System</button>
   </nav>
@@ -193,6 +194,27 @@
     </div>
   </div>
   <main id="feed"></main>
+  <section id="screen-panel" class="panel">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <div style="font-size:13px;font-weight:700;letter-spacing:1px">LIVE REMOTE SCREEN & TOUCHPAD</div>
+      <div style="display:flex;gap:6px">
+        <button class="qbtn" id="scr-toggle" onclick="toggleScreenStream()">▶ Connect Stream</button>
+        <button class="qbtn" id="scr-clickmode" onclick="toggleClickMode()">Click: Left</button>
+      </div>
+    </div>
+    <div style="background:#000;border:1px solid var(--border);border-radius:12px;overflow:hidden;position:relative;text-align:center">
+      <img id="scr-img" alt="Tap Connect Stream to view PC screen" style="width:100%;max-height:58vh;object-fit:contain;display:block;cursor:crosshair" onclick="onScreenTap(event)">
+      <div id="scr-status" class="msg-sys" style="padding:10px">Stream paused. Tap Connect Stream to view and control your PC.</div>
+    </div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+      <input id="scr-type" placeholder="Type text to PC…" style="flex:1;min-width:140px;padding:8px 11px;background:var(--surface);border:1px solid var(--border);border-radius:10px;color:var(--text);font-size:13px">
+      <button class="qbtn" onclick="sendScreenType()">Type</button>
+      <button class="qbtn" onclick="sendScreenInput({type:'key',key:'enter'})">Enter</button>
+      <button class="qbtn" onclick="sendScreenInput({type:'scroll',dy:350})">Scroll ▲</button>
+      <button class="qbtn" onclick="sendScreenInput({type:'scroll',dy:-350})">Scroll ▼</button>
+      <button class="qbtn" onclick="sendScreenInput({type:'key',key:'alt+tab'})">Alt+Tab</button>
+    </div>
+  </section>
   <section id="studio-panel" class="panel">
     <div style="display:flex;justify-content:space-between;align-items:center">
       <div style="font-size:13px;font-weight:700;letter-spacing:1px">JARVIS STUDIO OUTPUTS</div>
@@ -215,7 +237,9 @@
       <button class="qbtn" onclick="quickCmd('Sync my knowledge RAG store')">Sync Knowledge RAG</button>
       <button class="qbtn" onclick="quickCmd('Check system CPU, RAM, and GPU status')">Full Diagnostics</button>
       <button class="qbtn" onclick="quickCmd('Check Cinema Studio Pro status')">Studio Status</button>
+      <button class="qbtn" id="tun-btn" onclick="toggleTunnel()">🌐 Start Outside-WiFi Tunnel</button>
     </div>
+    <div id="tun-info" class="msg-sys" style="text-align:left"></div>
   </section>
   <footer id="chat-footer">
     <input id="inp" placeholder="Send a command to JARVIS…" autocomplete="off">
@@ -296,19 +320,93 @@
       if (m.type === 'file_received') _onFileReceived(m);
     };
 
-    // ── Tabs, Studio Gallery, System Stats & Remote Approvals ─────────────────
+    // ── Tabs, Live Screen, Studio Gallery, System Stats & Remote Approvals ─────
+    let _scrWs = null;
+    let _scrClickMode = 'left'; // 'left' | 'right' | 'double'
+    let _scrBlobUrl = null;
+
     function switchTab(tab) {
       const feedEl = document.getElementById('feed');
+      const scrEl = document.getElementById('screen-panel');
       const studioEl = document.getElementById('studio-panel');
       const sysEl = document.getElementById('sys-panel');
       const footerEl = document.getElementById('chat-footer');
-      ['chat', 'studio', 'sys'].forEach(t => document.getElementById(`tab-${t}`).classList.toggle('active', t === tab));
+      ['chat', 'screen', 'studio', 'sys'].forEach(t => document.getElementById(`tab-${t}`).classList.toggle('active', t === tab));
       feedEl.style.display = (tab === 'chat') ? 'flex' : 'none';
       footerEl.style.display = (tab === 'chat') ? 'flex' : 'none';
+      scrEl.classList.toggle('active', tab === 'screen');
       studioEl.classList.toggle('active', tab === 'studio');
       sysEl.classList.toggle('active', tab === 'sys');
+      if (tab !== 'screen' && _scrWs) _stopScreenStream();
       if (tab === 'studio') loadStudioMedia();
       if (tab === 'sys') loadStats();
+    }
+
+    function toggleClickMode() {
+      const order = ['left', 'double', 'right'];
+      _scrClickMode = order[(order.indexOf(_scrClickMode) + 1) % order.length];
+      document.getElementById('scr-clickmode').textContent = 'Click: ' + _scrClickMode[0].toUpperCase() + _scrClickMode.slice(1);
+    }
+
+    function toggleScreenStream() {
+      if (_scrWs) { _stopScreenStream(); return; }
+      const st = document.getElementById('scr-status');
+      const btn = document.getElementById('scr-toggle');
+      const img = document.getElementById('scr-img');
+      const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
+      const ws = new WebSocket(`${wsProto}://${location.host}/ws/screen?token=${encodeURIComponent(_authToken)}`);
+      ws.binaryType = 'blob';
+      ws.onopen = () => { btn.textContent = '⏹ Stop Stream'; st.textContent = 'Live desktop connected — tap anywhere on image to click'; };
+      ws.onmessage = (ev) => {
+        if (typeof ev.data === 'string') {
+          try { const d = JSON.parse(ev.data); if (d.error) st.textContent = 'Screen capture note: ' + d.error; } catch {}
+          return;
+        }
+        if (_scrBlobUrl) URL.revokeObjectURL(_scrBlobUrl);
+        _scrBlobUrl = URL.createObjectURL(ev.data);
+        img.src = _scrBlobUrl;
+      };
+      ws.onclose = () => _stopScreenStream();
+      _scrWs = ws;
+    }
+
+    function _stopScreenStream() {
+      if (_scrWs) { const w = _scrWs; _scrWs = null; if (w.readyState < 2) w.close(); }
+      document.getElementById('scr-toggle').textContent = '▶ Connect Stream';
+      document.getElementById('scr-status').textContent = 'Stream paused.';
+    }
+
+    function sendScreenInput(evt) {
+      if (_scrWs && _scrWs.readyState === 1) {
+        _scrWs.send(JSON.stringify(evt));
+      } else {
+        _authFetch('/api/screen/input', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(evt)
+        });
+      }
+    }
+
+    function onScreenTap(ev) {
+      const img = ev.currentTarget;
+      const rect = img.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+      const ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+      const button = _scrClickMode === 'right' ? 'right' : 'left';
+      const clicks = _scrClickMode === 'double' ? 2 : 1;
+      sendScreenInput({ type: 'tap', nx, ny, button, clicks });
+      toast(`Tapped (${Math.round(nx * 100)}%, ${Math.round(ny * 100)}%)`);
+    }
+
+    function sendScreenType() {
+      const box = document.getElementById('scr-type');
+      const txt = box.value;
+      if (!txt) return;
+      box.value = '';
+      sendScreenInput({ type: 'type', text: txt });
+      toast('Typed to PC');
     }
 
     async function loadStudioMedia() {
@@ -342,7 +440,29 @@
         document.getElementById('st-ram').textContent = `${Math.round(d.ram_percent || 0)}%`;
         document.getElementById('st-bat').textContent = d.battery ? `${d.battery.percent}%${d.battery.plugged ? ' ⚡' : ''}` : 'AC';
         document.getElementById('st-rag').textContent = `${d.rag_chunks ?? 0}`;
+        const tr = await _authFetch('/api/tunnel/status');
+        const td = await tr.json();
+        const tbtn = document.getElementById('tun-btn');
+        const tinf = document.getElementById('tun-info');
+        if (td.running && td.url) {
+          tbtn.textContent = '⏹ Stop Tunnel';
+          tinf.innerHTML = `Remote URL: <a href="${esc(td.url)}" style="color:var(--green)">${esc(td.url)}</a>`;
+        } else {
+          tbtn.textContent = '🌐 Start Outside-WiFi Tunnel';
+          tinf.textContent = td.available ? 'cloudflared detected — ready for remote HTTPS access.' : 'Install cloudflared on PC to enable outside-WiFi HTTPS access.';
+        }
       } catch {}
+    }
+
+    async function toggleTunnel() {
+      const tbtn = document.getElementById('tun-btn');
+      const stopping = tbtn.textContent.includes('Stop');
+      try {
+        const res = await _authFetch(stopping ? '/api/tunnel/stop' : '/api/tunnel/start', { method: 'POST' });
+        const d = await res.json();
+        if (!res.ok || d.error) { toast(d.error || 'Tunnel unavailable'); }
+        await loadStats();
+      } catch { toast('Tunnel request failed'); }
     }
 
     function quickCmd(txt) {
